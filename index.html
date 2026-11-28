@@ -638,6 +638,7 @@ async function loadState(){
 let saveTimer=null;
 let syncPaused=false;
 let dirty=false;
+let saveVer=0;
 function getSavedAt(){ try{ return parseInt(localStorage.getItem('ms_saved_at'))||0; }catch(e){ return 0; } }
 function setSavedAt(t){ try{ localStorage.setItem('ms_saved_at', String(t)); }catch(e){} }
 function fmtTime(t){
@@ -655,14 +656,16 @@ function writeLocalNow(){
 }
 async function pushCloud(){
   if(!currentUser || syncPaused || !dirty) return;
+  const ver=saveVer;
   try{
     await setDoc(doc(db,'users',currentUser.uid), {data: currentStateJson(), updatedAt: getSavedAt()||Date.now()}, {merge:true});
-    dirty=false;
+    if(ver===saveVer) dirty=false;
   }catch(e){ console.error('클라우드 저장 실패', e); }
 }
 function saveState(){
   setSavedAt(Date.now());
   dirty=true;
+  saveVer++;
   writeLocalNow(); // 이 기기에는 바로 저장
   clearTimeout(saveTimer);
   saveTimer = setTimeout(pushCloud, 400);
@@ -1279,22 +1282,29 @@ onAuthStateChanged(auth, async (user)=>{
   try{
     const snap = await getDoc(doc(db,'users',user.uid));
     const cloudJson = (snap.exists() && snap.data().data) ? snap.data().data : null;
-    const localJson = currentStateJson();
+    const cloudT = (snap.exists() && snap.data().updatedAt) || 0;
+    const localJson = currentStateJson(); // 서버 응답을 기다리는 동안 바뀐 숫자까지 포함
     const localS = dataSummary(localJson);
+    const localT = getSavedAt();
     if(!cloudJson){
-      await setDoc(doc(db,'users',user.uid), {data: localJson, updatedAt: Date.now()});
-    } else if(getOwner()===user.uid || !hasData(localS) || normalizeState(localJson)===normalizeState(cloudJson)){
+      await setDoc(doc(db,'users',user.uid), {data: localJson, updatedAt: localT||Date.now()});
+    } else if(normalizeState(localJson)===normalizeState(cloudJson)){
+      // 같은 기록 - 그대로 사용
+    } else if(getOwner()===user.uid && localT > cloudT){
+      // 이 기기 기록이 더 최신 - 계정에 올림 (숫자가 옛날 기록으로 되돌아가지 않게)
+      dirty=true; saveVer++;
+    } else if(getOwner()===user.uid || !hasData(localS)){
       applyLoadedState(cloudJson);
+      setSavedAt(cloudT);
       await localSet(currentStateJson());
     } else {
-      const cloudT = (snap.data() && snap.data().updatedAt) || 0;
-      const choice = await askChoice(localS, dataSummary(cloudJson), getSavedAt(), cloudT, localJson, cloudJson);
+      const choice = await askChoice(localS, dataSummary(cloudJson), localT, cloudT, localJson, cloudJson);
       if(choice==='cloud'){
         applyLoadedState(cloudJson);
         setSavedAt(cloudT);
         await localSet(currentStateJson());
       } else {
-        await setDoc(doc(db,'users',user.uid), {data: localJson, updatedAt: getSavedAt()||Date.now()});
+        await setDoc(doc(db,'users',user.uid), {data: localJson, updatedAt: localT||Date.now()});
       }
     }
     setOwner(user.uid);
@@ -1305,6 +1315,7 @@ onAuthStateChanged(auth, async (user)=>{
   }finally{
     syncPaused = false;
   }
+  if(dirty) pushCloud();
 });
 
 function wireTopTabs(){
